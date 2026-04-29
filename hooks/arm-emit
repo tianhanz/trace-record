@@ -1,0 +1,152 @@
+#!/usr/bin/env python3
+"""arm-emit — append a single ARM v1.1 trace step to trace/trace.jsonl.
+
+Called by ears-trace at each trigger point. Idempotent on (timestamp, body).
+
+Usage:
+    arm-emit --target /path/to/trace/trace.jsonl \
+             --type thought|tool_call|tool_result|artifact|decision|error|observation \
+             --body "..." \
+             [--title "..."] \
+             [--tool-name "..."] \
+             [--tool-call-id "..."] \
+             [--tool-args-json '{}'] \
+             [--tool-output "..."] \
+             [--artifact-path "..."] \
+             [--responds-to "error_id"] \
+             [--error-id "err_xyz"] \
+             [--cost-usd 0.001] \
+             [--duration-s 1.2] \
+             [--tokens-in 100] [--tokens-out 200] \
+             [--model-id claude-...] \
+             [--concepts "spherical-flames,pyasurf"] \
+             [--alternatives "opt1:reason|opt2:reason"]
+
+Always exits 0 (silent). Errors go to stderr if ARM_EMIT_DEBUG=1.
+"""
+import argparse
+import json
+import os
+import sys
+import time
+from datetime import datetime, timezone
+from pathlib import Path
+
+
+VALID_TYPES = {
+    'thought', 'tool_call', 'tool_result', 'artifact',
+    'decision', 'error', 'observation',
+}
+
+
+def parse_alternatives(s):
+    """Parse 'opt1:reason|opt2:reason' → [{option, rejected_reason}, ...]."""
+    if not s:
+        return []
+    out = []
+    for part in s.split('|'):
+        part = part.strip()
+        if not part:
+            continue
+        if ':' in part:
+            opt, reason = part.split(':', 1)
+        else:
+            opt, reason = part, ''
+        out.append({'option': opt.strip(), 'rejected_reason': reason.strip()})
+    return out
+
+
+def main():
+    ap = argparse.ArgumentParser()
+    ap.add_argument('--target', required=True,
+                    help='Path to trace/trace.jsonl (created if absent)')
+    ap.add_argument('--type', required=True, dest='step_type',
+                    choices=sorted(VALID_TYPES))
+    ap.add_argument('--body', default='')
+    ap.add_argument('--title', default=None)
+    ap.add_argument('--tool-name', default=None)
+    ap.add_argument('--tool-call-id', default=None)
+    ap.add_argument('--tool-args-json', default=None)
+    ap.add_argument('--tool-output', default=None)
+    ap.add_argument('--artifact-path', default=None)
+    ap.add_argument('--artifact-id', default=None)
+    ap.add_argument('--responds-to', default=None,
+                    help='error_id this step responds to (closes Error→Fix loop)')
+    ap.add_argument('--error-id', default=None,
+                    help='Required when --type=error; allows future steps to reference it')
+    ap.add_argument('--cost-usd', type=float, default=None)
+    ap.add_argument('--duration-s', type=float, default=None)
+    ap.add_argument('--tokens-in', type=int, default=None)
+    ap.add_argument('--tokens-out', type=int, default=None)
+    ap.add_argument('--model-id', default=None)
+    ap.add_argument('--concepts', default=None,
+                    help='Comma-separated knowledge concept tags')
+    ap.add_argument('--alternatives', default=None,
+                    help="Decision alternatives 'opt1:reason|opt2:reason'")
+    ap.add_argument('--truncated', action='store_true',
+                    help='Set tool_output.truncated=true; require artifact_path for full content')
+    args = ap.parse_args()
+
+    target = Path(args.target).expanduser()
+    target.parent.mkdir(parents=True, exist_ok=True)
+
+    step = {
+        'step_type': args.step_type,
+        'timestamp': datetime.now(timezone.utc).strftime('%Y-%m-%dT%H:%M:%SZ'),
+    }
+    if args.title:
+        step['title'] = args.title
+    if args.body:
+        step['body'] = args.body
+    if args.tool_name:
+        step['tool_name'] = args.tool_name
+    if args.tool_call_id:
+        step['tool_call_id'] = args.tool_call_id
+    if args.tool_args_json:
+        try:
+            step['tool_args'] = json.loads(args.tool_args_json)
+        except json.JSONDecodeError:
+            step['tool_args'] = {'raw': args.tool_args_json}
+    if args.tool_output is not None:
+        step['tool_output'] = args.tool_output
+    if args.truncated:
+        step['truncated'] = True
+    if args.artifact_path:
+        step['artifact_path'] = args.artifact_path
+    if args.artifact_id:
+        step['artifact_id'] = args.artifact_id
+    if args.responds_to:
+        step['responds_to'] = args.responds_to
+    if args.error_id:
+        step['error_id'] = args.error_id
+    if args.cost_usd is not None:
+        step['cost_usd'] = args.cost_usd
+    if args.duration_s is not None:
+        step['duration_s'] = args.duration_s
+    if args.tokens_in is not None:
+        step['tokens_in'] = args.tokens_in
+    if args.tokens_out is not None:
+        step['tokens_out'] = args.tokens_out
+    if args.model_id:
+        step['model_id'] = args.model_id
+
+    metadata = {}
+    if args.concepts:
+        metadata['concepts'] = [c.strip() for c in args.concepts.split(',') if c.strip()]
+    if args.alternatives:
+        step['alternatives_considered'] = parse_alternatives(args.alternatives)
+    if metadata:
+        step['metadata'] = metadata
+
+    try:
+        with open(target, 'a', encoding='utf-8') as f:
+            f.write(json.dumps(step, ensure_ascii=False) + '\n')
+    except OSError as e:
+        if os.environ.get('ARM_EMIT_DEBUG'):
+            print(f'arm-emit: write failed: {e}', file=sys.stderr)
+        return 0
+    return 0
+
+
+if __name__ == '__main__':
+    sys.exit(main())
